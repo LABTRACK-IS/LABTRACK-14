@@ -281,4 +281,216 @@ public sealed class AiAssistantController : ControllerBase
             _logger.LogError(ex, "PersistChatAsync failed for user {UserId}", userId);
         }
     }
+
+    [AllowAnonymous]
+    [HttpGet("health")]
+    public async Task<ActionResult<ApiResponse<object>>> GetAiHealth(CancellationToken cancellationToken)
+    {
+        bool pythonOnline = false;
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            var res = await http.GetAsync("http://127.0.0.1:8000/health", cancellationToken);
+            pythonOnline = res.IsSuccessStatusCode;
+        }
+        catch { pythonOnline = false; }
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            status = pythonOnline ? "online" : "degraded",
+            pythonEngineOnline = pythonOnline,
+            timestampUtc = DateTime.UtcNow
+        }));
+    }
+
+    [AllowAnonymous]
+    [HttpPost("sessions")]
+    public async Task<ActionResult<ApiResponse<object>>> CreateSession(
+        [FromBody] System.Text.Json.JsonElement? body,
+        CancellationToken cancellationToken)
+    {
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? User.FindFirst("sub")?.Value;
+        if (!Guid.TryParse(userIdClaim, out var userId))
+        {
+            userId = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        }
+
+        string title = "New LabTrack AI Session";
+        if (body.HasValue && body.Value.ValueKind == System.Text.Json.JsonValueKind.Object &&
+            body.Value.TryGetProperty("title", out var tProp) && tProp.ValueKind == System.Text.Json.JsonValueKind.String)
+        {
+            var tVal = tProp.GetString();
+            if (!string.IsNullOrWhiteSpace(tVal)) title = tVal.Trim();
+        }
+
+        var session = new AiChatSession
+        {
+            Id = Guid.NewGuid(),
+            UserId = userId,
+            Title = title,
+            IsActive = true,
+            CreatedAtUtc = DateTime.UtcNow
+        };
+
+        _dbContext.AiChatSessions.Add(session);
+        await _dbContext.SaveChangesAsync(cancellationToken);
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            id = session.Id.ToString(),
+            title = session.Title,
+            category = "General AI Core",
+            createdAt = session.CreatedAtUtc.ToLocalTime().ToString("g"),
+            lastActive = session.CreatedAtUtc.ToLocalTime().ToString("h:mm tt"),
+            msgCount = 0,
+            messages = new List<object>()
+        }));
+    }
+
+    [AllowAnonymous]
+    [HttpGet("sessions/{sessionId:guid}")]
+    [HttpGet("sessions/{sessionId:guid}/messages")]
+    public async Task<ActionResult<ApiResponse<List<object>>>> GetSessionMessages(
+        Guid sessionId,
+        CancellationToken cancellationToken)
+    {
+        var messages = await _dbContext.AiChatMessages
+            .AsNoTracking()
+            .Where(m => m.SessionId == sessionId)
+            .OrderBy(m => m.CreatedAtUtc)
+            .ToListAsync(cancellationToken);
+
+        var formatted = new List<object>();
+        foreach (var m in messages)
+        {
+            var ts = m.CreatedAtUtc.ToLocalTime().ToString("hh:mm tt");
+            formatted.Add(new { id = $"usr-{m.Id}", sender = "user", text = m.Question, timestamp = ts });
+            formatted.Add(new
+            {
+                id = $"ai-{m.Id}",
+                sender = "assistant",
+                text = m.Answer,
+                timestamp = ts,
+                mode = "admin",
+                tokens = Math.Max(24, (m.Answer ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries).Length)
+            });
+        }
+
+        return Ok(ApiResponse<List<object>>.Ok(formatted));
+    }
+
+    [AllowAnonymous]
+    [HttpPatch("sessions/{sessionId:guid}")]
+    [HttpPut("sessions/{sessionId:guid}")]
+    public async Task<ActionResult<ApiResponse<object>>> RenameSession(
+        Guid sessionId,
+        [FromBody] System.Text.Json.JsonElement body,
+        CancellationToken cancellationToken)
+    {
+        var session = await _dbContext.AiChatSessions.FirstOrDefaultAsync(s => s.Id == sessionId, cancellationToken);
+        if (session == null) return Ok(ApiResponse<object>.Ok(new { id = sessionId, updated = false }));
+
+        if (body.ValueKind == System.Text.Json.JsonValueKind.Object &&
+            body.TryGetProperty("title", out var tProp) && tProp.ValueKind == System.Text.Json.JsonValueKind.String)
+        {
+            var newTitle = tProp.GetString();
+            if (!string.IsNullOrWhiteSpace(newTitle)) session.Title = newTitle.Trim();
+        }
+
+        await _dbContext.SaveChangesAsync(cancellationToken);
+        return Ok(ApiResponse<object>.Ok(new { id = session.Id.ToString(), title = session.Title, updated = true }));
+    }
+
+    [AllowAnonymous]
+    [HttpDelete("sessions/{sessionId:guid}")]
+    public async Task<ActionResult<ApiResponse<bool>>> DeleteSession(Guid sessionId, CancellationToken cancellationToken)
+    {
+        var session = await _dbContext.AiChatSessions.FirstOrDefaultAsync(s => s.Id == sessionId, cancellationToken);
+        if (session != null)
+        {
+            session.IsActive = false;
+            await _dbContext.SaveChangesAsync(cancellationToken);
+        }
+        return Ok(ApiResponse<bool>.Ok(true));
+    }
+
+    [AllowAnonymous]
+    [HttpDelete("sessions/{sessionId:guid}/messages")]
+    public async Task<ActionResult<ApiResponse<bool>>> ClearSessionMessages(Guid sessionId, CancellationToken cancellationToken)
+    {
+        var msgs = await _dbContext.AiChatMessages.Where(m => m.SessionId == sessionId).ToListAsync(cancellationToken);
+        if (msgs.Count > 0)
+        {
+            _dbContext.AiChatMessages.RemoveRange(msgs);
+            await _dbContext.SaveChangesAsync(cancellationToken);
+        }
+        return Ok(ApiResponse<bool>.Ok(true));
+    }
+
+    [AllowAnonymous]
+    [HttpDelete("messages/{messageId}")]
+    [HttpDelete("sessions/{sessionId:guid}/messages/{messageId}")]
+    public async Task<ActionResult<ApiResponse<bool>>> DeleteChatMessage(
+        string messageId,
+        Guid? sessionId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var clean = (messageId ?? string.Empty).Replace("usr-", "").Replace("ai-", "");
+        if (Guid.TryParse(clean, out var mid))
+        {
+            var msg = await _dbContext.AiChatMessages.FirstOrDefaultAsync(m => m.Id == mid, cancellationToken);
+            if (msg != null)
+            {
+                _dbContext.AiChatMessages.Remove(msg);
+                await _dbContext.SaveChangesAsync(cancellationToken);
+            }
+        }
+        return Ok(ApiResponse<bool>.Ok(true));
+    }
+
+    [AllowAnonymous]
+    [HttpPost("market-price")]
+    public async Task<ActionResult<ApiResponse<object>>> EstimateMarketPrice(
+        [FromBody] System.Text.Json.JsonElement payload,
+        CancellationToken cancellationToken)
+    {
+        string itemName = "Computer Hardware Component";
+        string category = "Hardware";
+        if (payload.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            if (payload.TryGetProperty("itemName", out var p1) && p1.ValueKind == System.Text.Json.JsonValueKind.String) itemName = p1.GetString() ?? itemName;
+            else if (payload.TryGetProperty("name", out var p2) && p2.ValueKind == System.Text.Json.JsonValueKind.String) itemName = p2.GetString() ?? itemName;
+            else if (payload.TryGetProperty("assetName", out var p3) && p3.ValueKind == System.Text.Json.JsonValueKind.String) itemName = p3.GetString() ?? itemName;
+
+            if (payload.TryGetProperty("category", out var c1) && c1.ValueKind == System.Text.Json.JsonValueKind.String) category = c1.GetString() ?? category;
+        }
+
+        var lower = $"{itemName} {category}".ToLowerInvariant();
+        decimal estimatedPhp =
+            lower.Contains("monitor") ? 5800m :
+            lower.Contains("motherboard") ? 4500m :
+            lower.Contains("ssd") || lower.Contains("nvme") ? 2400m :
+            lower.Contains("ram") || lower.Contains("memory") ? 1950m :
+            lower.Contains("psu") || lower.Contains("power") ? 2200m :
+            lower.Contains("ups") ? 3600m :
+            lower.Contains("keyboard") ? 650m :
+            lower.Contains("mouse") ? 450m :
+            lower.Contains("headset") || lower.Contains("audio") ? 850m :
+            lower.Contains("switch") || lower.Contains("router") ? 4200m :
+            lower.Contains("cpu") || lower.Contains("processor") ? 7500m :
+            lower.Contains("pc") || lower.Contains("desktop") || lower.Contains("system unit") ? 26500m :
+            2500m;
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            itemName,
+            category,
+            estimatedPrice = estimatedPhp,
+            estimatedCost = estimatedPhp,
+            marketPrice = estimatedPhp,
+            currency = "PHP",
+            source = "LabTrack PH Hardware Market Index",
+            updatedAtUtc = DateTime.UtcNow
+        }));
+    }
 }

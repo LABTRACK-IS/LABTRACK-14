@@ -2,13 +2,17 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#020617" />
     <meta
       name="description"
       content="JRMSU LabTrack - Jose Rizal Memorial State University Computer Laboratory Management & Anti-Proxy Hardware Telemetry System"
     />
+
+    <!-- High-priority preload so refresh renders the exact splash background immediately -->
+    <link rel="preload" as="image" href="/assets/images/sven%20gawapo.jpg" fetchpriority="high" />
+    <link rel="preload" as="image" href="/assets/images/sami.jpg" fetchpriority="high" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -18,6 +22,15 @@
     />
 
     <title>JRMSU LabTrack | University Laboratory Control Center</title>
+
+    <script>
+      (function () {
+        var p = (window.location.pathname || '/').toLowerCase().replace(/\/+$/, '') || '/';
+        if (p === '/' || p === '/laboratories' || p === '/features' || p === '/about') {
+          document.documentElement.classList.add('lt-has-instant-splash');
+        }
+      })();
+    </script>
 
     <style>
       :root {
@@ -36,6 +49,34 @@
         min-height: 100vh;
         display: flex;
         flex-direction: column;
+      }
+      /* Instant zero-flicker splash matching LandingLoadingScreen framing (Landing routes only) */
+      #lt-instant-splash {
+        display: none;
+        position: fixed;
+        inset: 0;
+        z-index: 9998;
+        background-color: #030712;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      html.lt-has-instant-splash #lt-instant-splash {
+        display: block;
+      }
+      #lt-instant-splash img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: top center;
+        display: block;
+      }
+      #lt-instant-splash .lt-instant-dock-veil {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 220px;
+        background: linear-gradient(to top, rgba(2, 6, 23, 0.95), rgba(2, 6, 23, 0.72) 55%, transparent);
       }
       .app-loader {
         position: fixed;
@@ -71,12 +112,13 @@
     </style>
   </head>
   <body class="bg-slate-950 text-slate-100 font-sans antialiased selection:bg-cyan-500 selection:text-slate-950">
-    <div id="root">
-      <div class="app-loader" id="app-initial-loader">
-        <div class="app-loader-spinner"></div>
-        <div class="app-loader-text">Initializing JRMSU LabTrack...</div>
-      </div>
+    <!-- Seamless Pre-React Splash Cover (removed automatically once LandingLoadingScreen mounts) -->
+    <div id="lt-instant-splash" aria-hidden="true">
+      <img src="/assets/images/sven%20gawapo.jpg" alt="" fetchpriority="high" decoding="sync" />
+      <div class="lt-instant-dock-veil"></div>
     </div>
+
+    <div id="root"></div>
 
     <script type="module" src="/src/main.tsx"></script>
 

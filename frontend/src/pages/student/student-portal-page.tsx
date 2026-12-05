@@ -1,17 +1,18 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import {  useParams, useNavigate, useSearchParams, Navigate } from 'react-router-dom';;
+import '@/components/SkeletonLoader3D';
+import React, { useState, useRef, useEffect, useCallback, useMemo, useLayoutEffect } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { 
   AlertTriangle, Clock, CheckCircle2, 
   X, Home, Bell, User, Send, ShieldAlert, Laptop,
   Trash2, ChevronRight, BookOpen, LogOut, ChevronDown,
   Award, Download, ShieldCheck,
   QrCode, Activity, FileText, Sparkles, MapPin,
-  UserCheck, Zap, Monitor, RefreshCw, Check, Calendar,
+  UserCheck, Zap, Monitor, Check, Calendar,
   Printer
 } from 'lucide-react';
-import { usePcSession } from '../../hooks/usePcSession';
-import { apiClient } from '../../api/apiClient';
-import { useAuth } from '../../context/auth-context';
+import { usePcSession } from '@/hooks/usePcSession';
+import { apiClient } from '@/lib/api-client';
+import { useAuth } from '@/context/auth-context';
 
 const COMPLETE_PROBLEM_CATEGORIES = [
   'No Display / Black Screen',
@@ -29,6 +30,137 @@ const COMPLETE_PROBLEM_CATEGORIES = [
   'Others'
 ];
 
+// ============================================================================
+// PRESENCE SENSOR & AUTOMATION TIMINGS
+// ============================================================================
+const TAB_SWITCH_GRACE_MS = 60_000;      // 60s Green tolerance kapag nag-YouTube / Music / FB saglit sa ibang tab
+const MAX_AWAY_ABANDON_MS = 600_000;     // 10 mins na hindi na talaga bumalik -> auto-logout (true abandonment)
+const YELLOW_TO_MODAL_DELAY_MS = 3_000;  // 3s Yellow warning kapag AFK sa mismong page bago ang 59s modal
+const AFK_IDLE_THRESHOLD_MS = 300_000;   // 5 mins walang galaw sa mismong page -> Yellow -> 59s modal
+const WARNING_COUNTDOWN_SECONDS = 59;    // Fresh 59s countdown pagbalik sa tab bago mag-auto-logout
+const HEARTBEAT_INTERVAL_MS = 59_000;    // 59s periodic heartbeat sync sa backend
+
+const OCCUPIED_REGISTRY_KEY = 'labtrack_occupied_pcs_v3';
+const SESSION_STARTED_AT_KEY = 'labtrack_session_started_at';
+const SESSION_ALIVE_KEY = 'labtrack_session_alive';
+const WARNING_DEADLINE_KEY = 'labtrack_warning_deadline';
+const HIDDEN_AT_KEY = 'labtrack_hidden_at';
+const SERVICE_DESK_SHARED_KEY = 'labtrack_service_tickets_v4';
+const REALTIME_CHANNEL_NAME = 'labtrack_realtime_bus';
+
+const compressReportPhoto = (file: File, maxDim = 720): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read photo file'));
+    reader.onload = () => {
+      const src = typeof reader.result === 'string' ? reader.result : '';
+      if (!src) {
+        reject(new Error('Invalid photo data'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => resolve(src);
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(src);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.78));
+        } catch {
+          resolve(src);
+        }
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+
+const syncStudentReportToAdminDesk = (ticket: {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  lab: string;
+  workstation: string;
+  reportedBy: string;
+  photoUrl?: string;
+}) => {
+  const createdAt = new Date().toISOString();
+  const normalizedTicket = {
+    id: ticket.id,
+    title: ticket.title,
+    category: ticket.category,
+    description: ticket.description,
+    lab: ticket.lab,
+    laboratoryName: ticket.lab,
+    workstation: ticket.workstation,
+    workstationCode: ticket.workstation,
+    reportedBy: ticket.reportedBy,
+    reportedByName: ticket.reportedBy,
+    status: 'OPEN',
+    createdAt,
+    reportedAtUtc: createdAt,
+    hasPhoto: Boolean(ticket.photoUrl),
+    ...(ticket.photoUrl
+      ? {
+          photoUrl: ticket.photoUrl,
+          imageUrl: ticket.photoUrl,
+          attachmentUrl: ticket.photoUrl,
+          photoDataUrl: ticket.photoUrl,
+          evidencePhoto: ticket.photoUrl
+        }
+      : {
+          photoUrl: undefined,
+          imageUrl: undefined,
+          attachmentUrl: undefined,
+          photoDataUrl: undefined,
+          evidencePhoto: undefined
+        })
+  };
+
+  try {
+    const raw = localStorage.getItem(SERVICE_DESK_SHARED_KEY);
+    const list: any[] = raw ? JSON.parse(raw) : [];
+    const safeList = Array.isArray(list) ? list : [];
+    const filtered = safeList.filter((item) => String(item?.id || '') !== String(normalizedTicket.id));
+    const next = [normalizedTicket, ...filtered].slice(0, 120);
+    localStorage.setItem(SERVICE_DESK_SHARED_KEY, JSON.stringify(next));
+  } catch {
+    try {
+      const raw = localStorage.getItem(SERVICE_DESK_SHARED_KEY);
+      const list: any[] = raw ? JSON.parse(raw) : [];
+      const trimmed = (Array.isArray(list) ? list : []).slice(0, 25);
+      localStorage.setItem(SERVICE_DESK_SHARED_KEY, JSON.stringify([normalizedTicket, ...trimmed]));
+    } catch {}
+  }
+
+  const msg = {
+    type: 'PROBLEM_REPORT_SUBMITTED',
+    payload: normalizedTicket,
+    _localSource: 'student_portal_page',
+    ts: Date.now()
+  };
+
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(REALTIME_CHANNEL_NAME);
+      ch.postMessage(msg);
+      ch.close();
+    }
+  } catch {}
+
+  try {
+    window.dispatchEvent(new CustomEvent('labtrack:realtime-sync', { detail: msg }));
+  } catch {}
+};
+
 const parsePcNumber = (val: any): number | null => {
   if (!val) return null;
   const str = String(val).toUpperCase().trim();
@@ -43,8 +175,6 @@ const formatWs = (val: any) => {
   return num !== null ? `WS-${String(num).padStart(2, '0')}` : 'WS-00';
 };
 
-const OCCUPIED_REGISTRY_KEY = 'labtrack_occupied_pcs_v3';
-
 const getTabId = (): string => {
   let tabId = sessionStorage.getItem('labtrack_tab_id');
   if (!tabId) {
@@ -52,6 +182,50 @@ const getTabId = (): string => {
     sessionStorage.setItem('labtrack_tab_id', tabId);
   }
   return tabId;
+};
+
+const getOrCreateSessionStartMs = (): number => {
+  try {
+    const saved = sessionStorage.getItem(SESSION_STARTED_AT_KEY);
+    if (saved) {
+      const parsed = Number(saved);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    const now = Date.now();
+    sessionStorage.setItem(SESSION_STARTED_AT_KEY, String(now));
+    return now;
+  } catch {
+    return Date.now();
+  }
+};
+
+const getApiBaseUrl = (): string => {
+  const base = (apiClient.defaults?.baseURL || '').trim();
+  return base.replace(/\/+$/, '');
+};
+
+const sendKeepalivePost = (endpoint: string, payload: Record<string, any>) => {
+  const url = `${getApiBaseUrl()}${endpoint}`;
+  const body = JSON.stringify(payload);
+  const token = sessionStorage.getItem('labtrack_token') || localStorage.getItem('labtrack_token');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  try {
+    fetch(url, {
+      method: 'POST',
+      headers,
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    try {
+      if (navigator.sendBeacon) {
+        const blob = new Blob([body], { type: 'application/json' });
+        navigator.sendBeacon(url, blob);
+      }
+    } catch {}
+  }
 };
 
 const determineInitialPc = (fromUrlPc: string | null, capacity: number): string => {
@@ -67,13 +241,13 @@ const determineInitialPc = (fromUrlPc: string | null, capacity: number): string 
     }
   }
 
-  // 2. Kung walang URL param, tsaka lang titingnan ang naka-save sa session
+  // 2. Fallback to saved session if no URL parameter is present
   const claimedInTab = sessionStorage.getItem('labtrack_claimed_pc');
   if (claimedInTab && claimedInTab !== 'PC-FULL') {
     return claimedInTab;
   }
 
-  // 3. Kung wala pa ring naka-save, mag-assign ng bakante
+  // 3. Assign an available workstation if no session is saved
   const occupiedSet = new Set<number>();
   try {
     const raw = localStorage.getItem(OCCUPIED_REGISTRY_KEY);
@@ -104,13 +278,16 @@ export const StudentPortalPage: React.FC = () => {
   const { user } = useAuth();
   
   const studentName = user ? ((user.firstName || '') + ' ' + (user.lastName || '')).trim() || 'Student' : 'Student';
+  const studentInitial = studentName.charAt(0).toUpperCase() || 'S';
 
   const { workstationId: pathParam } = useParams<{ workstationId: string }>();
   const [searchParams] = useSearchParams();
   const pcFromQuery = searchParams.get('pc');
   const labFromQuery = searchParams.get('lab');
-  const capacityFromQuery = parseInt(searchParams.get('capacity') || '61');
+  const capacityFromQuery = parseInt(searchParams.get('capacity') || '61', 10);
   const scheduleFromQuery = searchParams.get('schedule');
+
+  const hasEntryParams = !!(labFromQuery || pcFromQuery || pathParam || searchParams.get('lab') || searchParams.get('pc'));
 
   const initialPc = useMemo(() => {
     return determineInitialPc(pcFromQuery || pathParam || null, capacityFromQuery);
@@ -127,18 +304,35 @@ export const StudentPortalPage: React.FC = () => {
 
   const [assignedPc, setAssignedPc] = useState<string>(initialPc);
 
+  // Sync active session & occupied PCs
   useEffect(() => {
+    if (!hasEntryParams) return;
+
     const syncBackendOccupiedPcs = async () => {
       const currentTabId = getTabId();
-      
+      sessionStorage.setItem(SESSION_ALIVE_KEY, '1');
+      const startedAt = getOrCreateSessionStartMs();
+
       if (pcFromQuery || pathParam) {
         setAssignedPc(initialPc);
+        if (initialPc && initialPc !== 'FULL') {
+          const newSession = {
+            lab: labFromQuery || "Main Lab",
+            pc: initialPc,
+            startedAt,
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000
+          };
+          localStorage.setItem("labtrack_active_session", JSON.stringify(newSession));
+          if (scheduleFromQuery) localStorage.setItem("labtrack_active_schedule", scheduleFromQuery);
+          setHasValidSession(true);
+        }
         return;
       }
 
       const claimedInTab = sessionStorage.getItem('labtrack_claimed_pc');
       if (claimedInTab && claimedInTab !== 'PC-FULL') {
         setAssignedPc(claimedInTab);
+        setHasValidSession(true);
         return;
       }
 
@@ -181,7 +375,7 @@ export const StudentPortalPage: React.FC = () => {
           const newSession = {
             lab: labFromQuery || "Main Lab",
             pc: targetPc,
-            startedAt: Date.now(),
+            startedAt,
             expiresAt: Date.now() + 24 * 60 * 60 * 1000
           };
           localStorage.setItem("labtrack_active_session", JSON.stringify(newSession));
@@ -200,10 +394,10 @@ export const StudentPortalPage: React.FC = () => {
     };
 
     syncBackendOccupiedPcs();
-  }, [capacityFromQuery, labFromQuery, scheduleFromQuery, pcFromQuery, pathParam, initialPc]);
+  }, [hasEntryParams, capacityFromQuery, labFromQuery, scheduleFromQuery, pcFromQuery, pathParam, initialPc]);
 
   useEffect(() => {
-    if (!assignedPc || assignedPc === 'FULL') return;
+    if (!hasEntryParams || !assignedPc || assignedPc === 'FULL') return;
     const registerHeartbeat = () => {
       try {
         const tabId = getTabId();
@@ -217,7 +411,7 @@ export const StudentPortalPage: React.FC = () => {
     registerHeartbeat();
     const interval = setInterval(registerHeartbeat, 3000);
     return () => clearInterval(interval);
-  }, [assignedPc]);
+  }, [hasEntryParams, assignedPc]);
 
   const workstationId = assignedPc || initialPc;
   let derivedLab = labFromQuery;
@@ -254,9 +448,29 @@ export const StudentPortalPage: React.FC = () => {
     return `STU-${idNum}`;
   }, [displayStation]);
 
-  const navigate = useNavigate();
+  const [activeTab, setActiveTab] = useState<'home' | 'history' | 'notifications' | 'profile'>(() => {
+    try {
+      const saved = sessionStorage.getItem('labtrack_student_tab');
+      if (saved === 'home' || saved === 'history' || saved === 'notifications' || saved === 'profile') {
+        return saved;
+      }
+    } catch {}
+    return 'home';
+  });
 
-  const [activeTab, setActiveTab] = useState<'home' | 'history' | 'notifications' | 'profile'>('home');
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('labtrack_student_tab', activeTab);
+    } catch {}
+  }, [activeTab]);
+
+  const prevStudentTabRef = useRef(activeTab);
+  useLayoutEffect(() => {
+    if (prevStudentTabRef.current === activeTab) return;
+    prevStudentTabRef.current = activeTab;
+    (window as any).__ltTriggerPortalSkeleton?.(850);
+  }, [activeTab]);
+
   const [showReportModal, setShowReportModal] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showDigitalIdModal, setShowDigitalIdModal] = useState(false);
@@ -269,28 +483,73 @@ export const StudentPortalPage: React.FC = () => {
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isPickingFileRef = useRef<boolean>(false);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [description, setDescription] = useState('');
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [reportSuccess, setReportSuccess] = useState(false);
 
-  const [sessionSeconds, setSessionSeconds] = useState(0);
+  // Persistent session start timestamp so duration stays accurate across tab switches & refresh
+  const sessionStartMsRef = useRef<number>(getOrCreateSessionStartMs());
+  const [sessionSeconds, setSessionSeconds] = useState<number>(() =>
+    Math.max(0, Math.floor((Date.now() - sessionStartMsRef.current) / 1000))
+  );
   const [currentDateStr, setCurrentDateStr] = useState('');
   const [currentTimeStr, setCurrentTimeStr] = useState('');
 
   const [heartbeatBpm, setHeartbeatBpm] = useState(74);
   const [isUserActive, setIsUserActive] = useState(true);
 
-  // --- 59-SECOND INACTIVITY / AWAY COUNTDOWN & AUTO-LOGOUT LOGIC ---
-  const [showInactivityWarning, setShowInactivityWarning] = useState(false);
-  const [isAway, setIsAway] = useState(false);
-  const [inactivityCountdown, setInactivityCountdown] = useState(59);
+  // --- 59-SECOND PRESENCE SENSOR & COUNTDOWN STATE ---
+  const [showInactivityWarning, setShowInactivityWarning] = useState<boolean>(() => {
+    try {
+      const savedDeadline = Number(sessionStorage.getItem(WARNING_DEADLINE_KEY) || 0);
+      return savedDeadline > Date.now();
+    } catch { return false; }
+  });
+  const [isAway, setIsAway] = useState<boolean>(() => {
+    try {
+      const savedDeadline = Number(sessionStorage.getItem(WARNING_DEADLINE_KEY) || 0);
+      return savedDeadline > Date.now();
+    } catch { return false; }
+  });
+  const [inactivityCountdown, setInactivityCountdown] = useState<number>(() => {
+    try {
+      const savedDeadline = Number(sessionStorage.getItem(WARNING_DEADLINE_KEY) || 0);
+      if (savedDeadline > Date.now()) {
+        return Math.max(1, Math.min(WARNING_COUNTDOWN_SECONDS, Math.ceil((savedDeadline - Date.now()) / 1000)));
+      }
+    } catch {}
+    return WARNING_COUNTDOWN_SECONDS;
+  });
 
-  const resetUserActivity = useCallback(() => {
-    setIsUserActive(true);
-    setShowInactivityWarning(false);
-    setIsAway(false);
-    setInactivityCountdown(59);
+  // Sensor Refs (immune to stale React closures and background timer throttling)
+  const isLoggingOutRef = useRef<boolean>(false);
+  const isAwayRef = useRef<boolean>(isAway);
+  const showWarningRef = useRef<boolean>(showInactivityWarning);
+  const warningDeadlineRef = useRef<number | null>(null);
+  const hiddenAtRef = useRef<number | null>(null);
+  const lastActivityMsRef = useRef<number>(Date.now());
+  const graceTimerRef = useRef<number | null>(null);
+  const abandonTimerRef = useRef<number | null>(null);
+  const yellowDelayTimerRef = useRef<number | null>(null);
+
+  useEffect(() => { isAwayRef.current = isAway; }, [isAway]);
+  useEffect(() => { showWarningRef.current = showInactivityWarning; }, [showInactivityWarning]);
+
+  const clearPendingSensorTimers = useCallback(() => {
+    if (graceTimerRef.current !== null) {
+      window.clearTimeout(graceTimerRef.current);
+      graceTimerRef.current = null;
+    }
+    if (abandonTimerRef.current !== null) {
+      window.clearTimeout(abandonTimerRef.current);
+      abandonTimerRef.current = null;
+    }
+    if (yellowDelayTimerRef.current !== null) {
+      window.clearTimeout(yellowDelayTimerRef.current);
+      yellowDelayTimerRef.current = null;
+    }
   }, []);
 
   const getOrCreateSessionUuid = () => {
@@ -330,6 +589,10 @@ export const StudentPortalPage: React.FC = () => {
   }, [historyData, sessionSeconds]);
 
   const handleLogout = useCallback(() => {
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
+    clearPendingSensorTimers();
+
     const currentPc = displayStation;
     const currentLab = scannedLocation.lab;
 
@@ -347,71 +610,347 @@ export const StudentPortalPage: React.FC = () => {
     sessionStorage.removeItem('labtrack_claimed_pc');
     sessionStorage.removeItem('labtrack_session_uuid');
     sessionStorage.removeItem('labtrack_tab_id');
+    sessionStorage.removeItem('labtrack_student_tab');
+    sessionStorage.removeItem(SESSION_STARTED_AT_KEY);
+    sessionStorage.removeItem(SESSION_ALIVE_KEY);
+    sessionStorage.removeItem(WARNING_DEADLINE_KEY);
+    sessionStorage.removeItem(HIDDEN_AT_KEY);
     localStorage.removeItem('labtrack_active_session');
 
     if (currentPc && currentPc !== 'FULL') {
-      apiClient.post('/api/v1/pc-usage/heartbeat', {
+      sendKeepalivePost('/api/v1/pc-usage/heartbeat', {
         workstationCode: currentPc,
         laboratoryName: currentLab,
         isActive: false
-      }).catch(() => {});
+      });
 
-      apiClient.post('/api/v1/pc-usage/end-session-release/' + sessionUuid, {}).catch(() => {});
+      sendKeepalivePost('/api/v1/pc-usage/end-session-release/' + sessionUuid, {});
     }
     try { endSession(); } catch (e) {}
 
-    window.location.href = "/student";
-  }, [displayStation, scannedLocation.lab, endSession, sessionUuid]);
+    window.location.replace("/student");
+  }, [clearPendingSensorTimers, displayStation, scannedLocation.lab, endSession, sessionUuid]);
 
-  // --- HEARTBEAT LOGIC: YELLOW FIRST -> 3 SECONDS -> COUNTDOWN ---
+  // Start the 59-second countdown modal (always fresh unless restoring an active modal on refresh)
+  const openInactivityModal = useCallback((customDeadlineMs?: number) => {
+    if (isLoggingOutRef.current) return;
+    clearPendingSensorTimers();
+
+    const deadline = customDeadlineMs ?? (Date.now() + WARNING_COUNTDOWN_SECONDS * 1000);
+    const remaining = Math.ceil((deadline - Date.now()) / 1000);
+
+    if (remaining <= 0) {
+      handleLogout();
+      return;
+    }
+
+    warningDeadlineRef.current = deadline;
+    try {
+      sessionStorage.setItem(WARNING_DEADLINE_KEY, String(deadline));
+    } catch {}
+
+    isAwayRef.current = true;
+    showWarningRef.current = true;
+    setIsAway(true);
+    setIsUserActive(false);
+    setInactivityCountdown(Math.min(WARNING_COUNTDOWN_SECONDS, remaining));
+    setShowInactivityWarning(true);
+  }, [clearPendingSensorTimers, handleLogout]);
+
+  // Transition Green -> Yellow first -> 3 seconds later -> fresh 59s Modal (used for on-page AFK)
+  const enterYellowThenModal = useCallback((delayMs: number = YELLOW_TO_MODAL_DELAY_MS) => {
+    if (isLoggingOutRef.current || showWarningRef.current) return;
+    clearPendingSensorTimers();
+
+    isAwayRef.current = true;
+    setIsAway(true);
+    setIsUserActive(false);
+
+    if (delayMs <= 0) {
+      openInactivityModal();
+      return;
+    }
+
+    yellowDelayTimerRef.current = window.setTimeout(() => {
+      openInactivityModal();
+    }, delayMs);
+  }, [clearPendingSensorTimers, openInactivityModal]);
+
+  // Explicit user confirmation ("I'm still here") -> returns to Active Green
+  const resetUserActivity = useCallback(() => {
+    clearPendingSensorTimers();
+    warningDeadlineRef.current = null;
+    hiddenAtRef.current = null;
+    lastActivityMsRef.current = Date.now();
+
+    try {
+      sessionStorage.removeItem(WARNING_DEADLINE_KEY);
+      sessionStorage.removeItem(HIDDEN_AT_KEY);
+    } catch {}
+
+    isAwayRef.current = false;
+    showWarningRef.current = false;
+    setIsUserActive(true);
+    setIsAway(false);
+    setShowInactivityWarning(false);
+    setInactivityCountdown(WARNING_COUNTDOWN_SECONDS);
+  }, [clearPendingSensorTimers]);
+
+  // Restore persisted countdown deadline on mount (e.g., if student refreshed while 59s modal was already visible)
   useEffect(() => {
-    let awayTimer: any = null;
+    if (!hasEntryParams || assignedPc === 'FULL') return;
+    try {
+      const savedDeadline = Number(sessionStorage.getItem(WARNING_DEADLINE_KEY) || 0);
+      if (savedDeadline > 0) {
+        if (savedDeadline <= Date.now()) {
+          handleLogout();
+        } else {
+          openInactivityModal(savedDeadline);
+        }
+      }
+    } catch {}
+  }, [hasEntryParams, assignedPc, handleLogout, openInactivityModal]);
 
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden' || document.hidden) {
-        setIsAway(true);
-        setIsUserActive(false);
-        
-        if (awayTimer) clearTimeout(awayTimer);
-        awayTimer = setTimeout(() => {
-          setShowInactivityWarning(true);
-        }, 3000);
-      } else {
-        setIsAway(false);
-        setShowInactivityWarning(false);
-        setInactivityCountdown(59);
-        setIsUserActive(true);
-        if (awayTimer) clearTimeout(awayTimer);
-        resetUserActivity();
+  // ============================================================================
+  // SENSOR 1: SMART TAB-SWITCH HANDLING (YouTube / Music / FB Friendly)
+  // ============================================================================
+  useEffect(() => {
+    if (!hasEntryParams || assignedPc === 'FULL') return;
+
+    const handleTabHidden = () => {
+      if (isLoggingOutRef.current || isPickingFileRef.current || showWarningRef.current) return;
+
+      if (hiddenAtRef.current === null) {
+        const now = Date.now();
+        hiddenAtRef.current = now;
+        try { sessionStorage.setItem(HIDDEN_AT_KEY, String(now)); } catch {}
+      }
+
+      const elapsed = Date.now() - (hiddenAtRef.current || Date.now());
+
+      if (!isAwayRef.current && graceTimerRef.current === null) {
+        const remainingGrace = Math.max(0, TAB_SWITCH_GRACE_MS - elapsed);
+        graceTimerRef.current = window.setTimeout(() => {
+          graceTimerRef.current = null;
+          if (!document.hidden || isLoggingOutRef.current) return;
+          isAwayRef.current = true;
+          setIsAway(true);
+          setIsUserActive(false);
+        }, remainingGrace);
+      }
+
+      if (abandonTimerRef.current === null) {
+        const remainingAbandon = Math.max(0, MAX_AWAY_ABANDON_MS - elapsed);
+        abandonTimerRef.current = window.setTimeout(() => {
+          abandonTimerRef.current = null;
+          if (document.hidden && !isLoggingOutRef.current) {
+            handleLogout();
+          }
+        }, remainingAbandon);
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('blur', handleVisibility);
+    const handleTabVisible = () => {
+      if (isLoggingOutRef.current) return;
+
+      clearPendingSensorTimers();
+
+      if (isPickingFileRef.current) {
+        isPickingFileRef.current = false;
+        hiddenAtRef.current = null;
+        try { sessionStorage.removeItem(HIDDEN_AT_KEY); } catch {}
+        return;
+      }
+
+      if (showWarningRef.current && warningDeadlineRef.current) {
+        const remaining = Math.ceil((warningDeadlineRef.current - Date.now()) / 1000);
+        if (remaining <= 0) {
+          handleLogout();
+        } else {
+          setIsAway(true);
+          setIsUserActive(false);
+          setInactivityCountdown(Math.min(WARNING_COUNTDOWN_SECONDS, remaining));
+          setShowInactivityWarning(true);
+        }
+        return;
+      }
+
+      const hiddenStart = hiddenAtRef.current || Number(sessionStorage.getItem(HIDDEN_AT_KEY) || 0);
+      hiddenAtRef.current = null;
+      try { sessionStorage.removeItem(HIDDEN_AT_KEY); } catch {}
+
+      if (!hiddenStart) return;
+
+      const awayDurationMs = Date.now() - hiddenStart;
+
+      if (awayDurationMs < TAB_SWITCH_GRACE_MS) {
+        lastActivityMsRef.current = Date.now();
+        isAwayRef.current = false;
+        setIsAway(false);
+        setIsUserActive(true);
+        return;
+      }
+
+      if (awayDurationMs >= MAX_AWAY_ABANDON_MS) {
+        handleLogout();
+        return;
+      }
+
+      openInactivityModal();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' || document.hidden) {
+        handleTabHidden();
+      } else {
+        handleTabVisible();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('blur', handleVisibility);
-      if (awayTimer) clearTimeout(awayTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      clearPendingSensorTimers();
     };
-  }, [resetUserActivity]);
+  }, [hasEntryParams, assignedPc, clearPendingSensorTimers, handleLogout, openInactivityModal]);
 
-  // Countdown interval para sa 59 seconds
+  // ============================================================================
+  // SENSOR 2: BROWSER BACK-BUTTON GUARD (Catches Back -> Fresh 59s Modal)
+  // ============================================================================
   useEffect(() => {
-    let countdownTimer: any = null;
-    if (showInactivityWarning && inactivityCountdown > 0) {
-      countdownTimer = setInterval(() => {
-        setInactivityCountdown(prev => {
-          if (prev <= 1) {
-            clearInterval(countdownTimer);
-            handleLogout(); 
-            return 0;
+    if (!hasEntryParams || assignedPc === 'FULL') return;
+
+    try {
+      window.history.pushState({ labtrackStudentGuard: true }, '', window.location.href);
+    } catch {}
+
+    const handlePopState = () => {
+      if (isLoggingOutRef.current) return;
+      try {
+        window.history.pushState({ labtrackStudentGuard: true }, '', window.location.href);
+      } catch {}
+      openInactivityModal();
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [hasEntryParams, assignedPc, openInactivityModal]);
+
+  // ============================================================================
+  // SENSOR 3: AFK IDLE DETECTION (5 mins no touch/mouse/key on page -> Yellow -> 59s Modal)
+  // ============================================================================
+  useEffect(() => {
+    if (!hasEntryParams || assignedPc === 'FULL') return;
+
+    let lastThrottle = 0;
+    const markActiveSignal = () => {
+      const now = Date.now();
+      if (now - lastThrottle < 1000) return;
+      lastThrottle = now;
+      if (!showWarningRef.current && !isAwayRef.current) {
+        lastActivityMsRef.current = now;
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'touchstart', 'scroll', 'mousemove'];
+    events.forEach((evt) => window.addEventListener(evt, markActiveSignal, { passive: true }));
+
+    const idleCheckInterval = window.setInterval(() => {
+      if (
+        isLoggingOutRef.current ||
+        document.hidden ||
+        isPickingFileRef.current ||
+        showWarningRef.current ||
+        isAwayRef.current
+      ) {
+        return;
+      }
+      if (Date.now() - lastActivityMsRef.current >= AFK_IDLE_THRESHOLD_MS) {
+        enterYellowThenModal(YELLOW_TO_MODAL_DELAY_MS);
+      }
+    }, 1000);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, markActiveSignal));
+      window.clearInterval(idleCheckInterval);
+    };
+  }, [hasEntryParams, assignedPc, enterYellowThenModal]);
+
+  // ============================================================================
+  // SENSOR 4: BROWSER / TAB CLOSE (X) DETECTION (Keepalive release + BFCache check)
+  // ============================================================================
+  useEffect(() => {
+    if (!hasEntryParams || !displayStation || displayStation === 'FULL') return;
+
+    const handlePageHide = (e: PageTransitionEvent) => {
+      if (isLoggingOutRef.current) return;
+
+      sendKeepalivePost('/api/v1/pc-usage/heartbeat', {
+        workstationCode: displayStation,
+        laboratoryName: scannedLocation.lab,
+        isActive: false
+      });
+
+      if (showWarningRef.current) {
+        sendKeepalivePost('/api/v1/pc-usage/end-session-release/' + sessionUuid, {});
+      }
+
+      if (!e.persisted) {
+        try {
+          const raw = localStorage.getItem(OCCUPIED_REGISTRY_KEY);
+          if (raw) {
+            const map: Record<string, { tabId: string; ts: number }> = JSON.parse(raw);
+            if (map[displayStation]?.tabId === getTabId()) {
+              delete map[displayStation];
+              localStorage.setItem(OCCUPIED_REGISTRY_KEY, JSON.stringify(map));
+            }
           }
-          return prev - 1;
-        });
-      }, 1000);
+        } catch {}
+      }
+    };
+
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && showWarningRef.current && warningDeadlineRef.current) {
+        const remaining = Math.ceil((warningDeadlineRef.current - Date.now()) / 1000);
+        if (remaining <= 0) handleLogout();
+      }
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
+
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [hasEntryParams, displayStation, scannedLocation.lab, sessionUuid, handleLogout]);
+
+  // ============================================================================
+  // ACCURATE TIMESTAMP-BASED 59-SECOND COUNTDOWN TICKER
+  // ============================================================================
+  useEffect(() => {
+    if (!showInactivityWarning) return;
+
+    if (!warningDeadlineRef.current) {
+      warningDeadlineRef.current = Date.now() + WARNING_COUNTDOWN_SECONDS * 1000;
+      try { sessionStorage.setItem(WARNING_DEADLINE_KEY, String(warningDeadlineRef.current)); } catch {}
     }
-    return () => clearInterval(countdownTimer);
+
+    const syncCountdown = () => {
+      if (!warningDeadlineRef.current || isLoggingOutRef.current) return;
+      const remaining = Math.ceil((warningDeadlineRef.current - Date.now()) / 1000);
+      if (remaining <= 0) {
+        setInactivityCountdown(0);
+        handleLogout();
+      } else {
+        setInactivityCountdown(Math.min(WARNING_COUNTDOWN_SECONDS, remaining));
+      }
+    };
+
+    syncCountdown();
+    const countdownTimer = window.setInterval(syncCountdown, 500);
+    return () => window.clearInterval(countdownTimer);
   }, [showInactivityWarning, handleLogout]);
 
   // Fetch Notifications & History
@@ -450,45 +989,51 @@ export const StudentPortalPage: React.FC = () => {
     fetchHistory();
   }, [hasValidSession, labFromQuery, pcFromQuery, pathParam]);
 
+  // Persistent real-time clock & accurate duration
   useEffect(() => {
     const updateDateTime = () => {
       const now = new Date();
       setCurrentDateStr(now.toLocaleDateString('en-US', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }));
       setCurrentTimeStr(now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }));
+      setSessionSeconds(Math.max(0, Math.floor((Date.now() - sessionStartMsRef.current) / 1000)));
     };
 
     updateDateTime();
-    const timer = setInterval(() => {
-      setSessionSeconds(prev => prev + 1);
-      updateDateTime();
-    }, 1000);
-
-    return () => clearInterval(timer);
+    const timer = window.setInterval(updateDateTime, 1000);
+    return () => window.clearInterval(timer);
   }, []);
 
+  // Realistic Heartbeat BPM (Active Green: 72-78 BPM | Away Yellow: 52-58 BPM)
   useEffect(() => {
-    const heartbeatTimer = setInterval(() => {
-      setHeartbeatBpm(isUserActive ? 72 + Math.floor(Math.random() * 6) : 60 + Math.floor(Math.random() * 4));
-    }, 1200);
-    return () => clearInterval(heartbeatTimer);
-  }, [isUserActive]);
+    const updateBpm = () => {
+      setHeartbeatBpm(
+        !isAway && isUserActive
+          ? 72 + Math.floor(Math.random() * 7)
+          : 52 + Math.floor(Math.random() * 7)
+      );
+    };
+    updateBpm();
+    const heartbeatTimer = window.setInterval(updateBpm, 1200);
+    return () => window.clearInterval(heartbeatTimer);
+  }, [isAway, isUserActive]);
 
+  // 59-Second Periodic Backend Heartbeat Sync (+ immediate sync on Green/Yellow status change)
   useEffect(() => {
-    if (!hasValidSession && !labFromQuery) return;
+    if ((!hasValidSession && !hasEntryParams) || !displayStation || displayStation === 'FULL') return;
     const sendHeartbeat = async () => {
-      if (!displayStation) return;
+      if (isLoggingOutRef.current) return;
       try {
         await apiClient.post('/api/v1/pc-usage/heartbeat', {
           workstationCode: displayStation,
           laboratoryName: scannedLocation.lab,
-          isActive: isUserActive
+          isActive: !isAway && isUserActive
         });
       } catch (err) {}
     };
     sendHeartbeat();
-    const hbi = setInterval(sendHeartbeat, 30000);
-    return () => clearInterval(hbi);
-  }, [hasValidSession, labFromQuery, displayStation, scannedLocation.lab, isUserActive]);
+    const hbi = window.setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+    return () => window.clearInterval(hbi);
+  }, [hasValidSession, hasEntryParams, displayStation, scannedLocation.lab, isAway, isUserActive]);
 
   const formatDuration = (totalSecs: number) => {
     const hrs = Math.floor(totalSecs / 3600);
@@ -501,9 +1046,14 @@ export const StudentPortalPage: React.FC = () => {
     cat.toLowerCase().includes(categorySearchQuery.toLowerCase())
   );
 
-  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    isPickingFileRef.current = false;
     const file = e.target.files?.[0];
-    if (file) {
+    if (!file) return;
+    try {
+      const compressed = await compressReportPhoto(file, 720);
+      setPhotoPreview(compressed);
+    } catch {
       const reader = new FileReader();
       reader.onloadend = () => setPhotoPreview(reader.result as string);
       reader.readAsDataURL(file);
@@ -520,16 +1070,18 @@ export const StudentPortalPage: React.FC = () => {
     setNotifications(prev => prev.filter(n => n.id !== id));
   };
 
-  const handleReportSubmit = (e: React.FormEvent) => {
+  const handleReportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const finalCategory = selectedCategory || categorySearchQuery || 'General Technical Issue';
-    if (!description.trim()) return;
+    if (!description.trim() || isSubmittingReport) return;
 
-    const descSnapshot = description;
-    const photoSnapshot = photoPreview;
+    setIsSubmittingReport(true);
+    const descSnapshot = description.trim();
+    const photoSnapshot = photoPreview && photoPreview.trim() ? photoPreview.trim() : null;
     const stationSnapshot = displayStation;
     const labSnapshot = scannedLocation.lab;
     const campusSnapshot = scannedLocation.campus;
+    const fallbackId = `stu-${Date.now()}`;
 
     setNotifications(prev => [
       {
@@ -544,23 +1096,59 @@ export const StudentPortalPage: React.FC = () => {
 
     setReportSuccess(true);
 
-    apiClient.post('/api/v1/problem-reports', {
-      campus: campusSnapshot, title: finalCategory,
-      labName: labSnapshot,
-      workstationId: null,
-      assetId: null,
-      category: finalCategory,
-      description: descSnapshot,
-      hasPhoto: !!photoSnapshot,
-    }).catch(() => {});
+    try {
+      const res = await apiClient.post('/api/v1/problem-reports', {
+        campus: campusSnapshot,
+        title: finalCategory,
+        labName: labSnapshot,
+        laboratoryName: labSnapshot,
+        workstationId: null,
+        workstationCode: stationSnapshot,
+        workstationNumber: stationSnapshot,
+        assetId: null,
+        category: finalCategory,
+        description: descSnapshot,
+        reportedByName: studentName,
+        hasPhoto: Boolean(photoSnapshot),
+        photoUrl: photoSnapshot,
+        imageUrl: photoSnapshot,
+        attachmentUrl: photoSnapshot,
+        photoDataUrl: photoSnapshot,
+        evidencePhoto: photoSnapshot
+      });
 
-    setTimeout(() => {
+      const createdId = String(res?.data?.data?.id || res?.data?.id || fallbackId);
+      syncStudentReportToAdminDesk({
+        id: createdId,
+        title: finalCategory,
+        category: finalCategory,
+        description: descSnapshot,
+        lab: labSnapshot,
+        workstation: stationSnapshot,
+        reportedBy: studentName,
+        photoUrl: photoSnapshot || undefined
+      });
+    } catch {
+      syncStudentReportToAdminDesk({
+        id: fallbackId,
+        title: finalCategory,
+        category: finalCategory,
+        description: descSnapshot,
+        lab: labSnapshot,
+        workstation: stationSnapshot,
+        reportedBy: studentName,
+        photoUrl: photoSnapshot || undefined
+      });
+    }
+
+    window.setTimeout(() => {
       setReportSuccess(false);
       setShowReportModal(false);
       setSelectedCategory('');
       setCategorySearchQuery('');
       setDescription('');
       setPhotoPreview(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       setIsSubmittingReport(false);
     }, 1400);
   };
@@ -571,7 +1159,8 @@ export const StudentPortalPage: React.FC = () => {
         JRMSU LABTRACK RECEIPT
 ========================================
 Station:    ${displayStation}
-Student:    Student
+Student:    ${studentName}
+Student ID: ${dynamicStudentId}
 Campus:     ${scannedLocation.campus}
 Lab:        ${scannedLocation.lab}
 Date:       ${currentDateStr}
@@ -596,12 +1185,11 @@ Status:     VERIFIED & SECURED SESSION
     setNotifications(prev => prev.map(n => n.id === id ? { ...n, unread: false } : n));
   };
 
-  const hasEntryParams = !!(labFromQuery || pcFromQuery || pathParam || searchParams.get('lab') || searchParams.get('pc'));
   if (!hasEntryParams) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-950 text-white p-6 text-center">
         <div className="max-w-md space-y-6 animate-in fade-in zoom-in-95 duration-300">
-          <div className="w-24 h-24 mx-auto rounded-full bg-blue-500/20 flex items-center justify-center border-2 border-blue-500/50">
+          <div className="w-24 h-24 mx-auto rounded-2xl bg-blue-500/20 flex items-center justify-center border-2 border-blue-500/50 shadow-lg shadow-blue-500/20">
             <svg className="w-12 h-12 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm14 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z" />
             </svg>
@@ -636,32 +1224,34 @@ Status:     VERIFIED & SECURED SESSION
     <div className="h-[100dvh] bg-slate-950 text-slate-100 flex flex-col w-full relative font-sans select-none overflow-hidden">
       
       <div 
-        className="fixed inset-0 z-0 bg-cover bg-center bg-no-repeat brightness-110 contrast-105 saturate-110 transition-transform duration-700"
+        className="fixed inset-0 z-0 bg-cover bg-center bg-no-repeat brightness-110 contrast-105 saturate-110 transition-transform duration-700 pointer-events-none"
         style={{ backgroundImage: "url('/assets/images/sami.jpg')" }}
       ></div>
-      <div className="fixed inset-0 z-0 bg-gradient-to-br from-slate-950/45 via-slate-900/35 to-blue-950/50"></div>
+      <div className="fixed inset-0 z-0 bg-gradient-to-br from-slate-950/45 via-slate-900/35 to-blue-950/50 pointer-events-none"></div>
 
       {/* --- 59-SECOND COUNTDOWN WARNING MODAL --- */}
       {showInactivityWarning && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/80 backdrop-blur-md px-4">
+        <div className="fixed inset-0 z-[10020] flex items-center justify-center bg-slate-950/80 backdrop-blur-md px-4">
           <div className="bg-blue-950/90 border border-blue-500/50 rounded-3xl p-8 max-w-md w-full shadow-2xl shadow-blue-500/20 text-center animate-in zoom-in-95 duration-300">
             <div className="w-20 h-20 bg-blue-500/20 rounded-full flex items-center justify-center mx-auto mb-6 border border-blue-500/30">
               <AlertTriangle className="w-10 h-10 text-blue-400 animate-pulse" />
             </div>
             <h3 className="text-2xl font-black text-white mb-2">Are you still there?</h3>
             <p className="text-blue-200 text-sm mb-6 leading-relaxed">
-              You have been inactive for a while. You will be logged out in <strong className="text-white text-xl font-mono">{inactivityCountdown}s</strong>.
+              You have been away or inactive for a while. You will be logged out in <strong className="text-white text-xl font-mono">{inactivityCountdown}s</strong>.
             </p>
             <div className="flex flex-col sm:flex-row gap-3">
               <button
+                type="button"
                 onClick={resetUserActivity}
-                className="flex-1 py-3.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl transition shadow-lg shadow-blue-500/30 active:scale-95"
+                className="flex-1 py-3.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl transition shadow-lg shadow-blue-500/30 active:scale-95 cursor-pointer"
               >
                 I'm still here
               </button>
               <button
-                onClick={() => { window.location.href = "/"; }}
-                className="flex-1 py-3.5 bg-blue-900/50 hover:bg-blue-900 text-blue-300 font-bold rounded-xl border border-blue-800 transition active:scale-95"
+                type="button"
+                onClick={handleLogout}
+                className="flex-1 py-3.5 bg-blue-900/50 hover:bg-blue-900 text-blue-300 font-bold rounded-xl border border-blue-800 transition active:scale-95 cursor-pointer"
               >
                 Leave
               </button>
@@ -670,7 +1260,7 @@ Status:     VERIFIED & SECURED SESSION
         </div>
       )}
 
-      <div className="relative z-10 w-full h-full flex flex-col overflow-hidden">
+      <div className="relative z-10 w-full h-full min-h-0 flex flex-col overflow-hidden">
         
         <style>{`
           @keyframes ecg-sweep {
@@ -745,7 +1335,7 @@ Status:     VERIFIED & SECURED SESSION
               ].map(tab => (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id as any)}
+                  type="button" style={{ touchAction: "manipulation" }} onClick={() => setActiveTab(tab.id as any)}
                   className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all duration-300 active:scale-95 ${
                     activeTab === tab.id 
                       ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-500/50' 
@@ -776,12 +1366,15 @@ Status:     VERIFIED & SECURED SESSION
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto no-scrollbar p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-6 pb-28 sm:pb-8">
+        <main
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-6 pb-28 sm:pb-8"
+          style={{ WebkitOverflowScrolling: "touch", touchAction: "pan-y" }}
+        >
           {activeTab === 'home' && (
             <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
               <div>
                 <h2 className="text-2xl sm:text-3xl font-black text-white tracking-tight flex items-center gap-2">
-                  <span>Welcome, Student!</span>
+                  <span>Welcome, {studentName}!</span>
                   <Sparkles className="w-6 h-6 text-amber-400 animate-pulse" />
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-400 mt-0.5">JRMSU Workstation Kiosk & Real-time Telemetry Dashboard</p>
@@ -1008,7 +1601,6 @@ Status:     VERIFIED & SECURED SESSION
                           className="p-4 bg-slate-800/40 hover:bg-slate-800 rounded-2xl border border-white/10 cursor-pointer flex justify-between items-center transition"
                         >
                           <div>
-                            {/* TINANGGAL ANG WS-04 TEXT DITO */}
                             <span className="font-extrabold text-slate-200 block text-sm">Previous Session</span>
                             <span className="text-xs text-slate-400">{dateStr}</span>
                           </div>
@@ -1099,11 +1691,11 @@ Status:     VERIFIED & SECURED SESSION
                   <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 text-white rounded-3xl p-6 shadow-2xl border border-cyan-500/30 relative overflow-hidden space-y-5">
                     <div className="flex items-center gap-4">
                       <div className="w-16 h-16 bg-gradient-to-tr from-blue-600 to-cyan-500 rounded-2xl flex items-center justify-center font-black text-2xl border-2 border-white/20 shadow-xl">
-                        {"S"}
+                        {studentInitial}
                       </div>
                       <div className="space-y-0.5">
                         <div className="flex items-center gap-1.5">
-                          <h3 className="font-black text-lg tracking-tight">Student</h3>
+                          <h3 className="font-black text-lg tracking-tight">{studentName}</h3>
                           <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
                         </div>
                         <p className="text-xs text-cyan-300 font-mono font-bold tracking-widest">{dynamicStudentId}</p>
@@ -1216,7 +1808,7 @@ Status:     VERIFIED & SECURED SESSION
           )}
         </main>
 
-        <nav className="sm:hidden fixed bottom-0 left-0 right-0 asean-glass border-t border-white/10 px-6 py-2.5 flex items-center justify-between text-slate-400 z-40 shadow-2xl">
+        <nav className="sm:hidden fixed bottom-0 left-0 right-0 asean-glass border-t border-white/10 px-6 py-2.5 flex items-center justify-between text-slate-400 z-[10005] shadow-2xl pointer-events-auto" style={{ paddingBottom: "max(0.625rem, env(safe-area-inset-bottom))" }}>
           {[
             { id: 'home', icon: Home, label: 'Home' },
             { id: 'history', icon: Clock, label: 'History' },
@@ -1225,8 +1817,8 @@ Status:     VERIFIED & SECURED SESSION
           ].map(tab => (
             <button 
               key={tab.id}
-              onClick={() => setActiveTab(tab.id as any)} 
-              className={`flex flex-col items-center gap-1 transition ${activeTab === tab.id ? 'text-cyan-400 font-bold' : ''}`}
+              type="button" style={{ touchAction: "manipulation" }} onClick={() => setActiveTab(tab.id as any)} 
+              className={`flex-1 flex flex-col items-center justify-center gap-1 py-1.5 cursor-pointer transition ${activeTab === tab.id ? 'text-cyan-400 font-bold' : ''}`}
             >
               <tab.icon className="w-5 h-5" />
               <span className="text-[10px]">{tab.label}</span>
@@ -1259,7 +1851,7 @@ Status:     VERIFIED & SECURED SESSION
                   <p className="text-xs text-slate-300">Lab technicians have been notified to inspect {displayStation}.</p>
                 </div>
               ) : (
-                <form onSubmit={handleReportSubmit} className="space-y-4">
+                <form onSubmit={(e) => void handleReportSubmit(e)} className="space-y-4">
                   <div className="space-y-1.5 relative">
                     <label className="text-xs font-bold text-slate-300 block">
                       Select or Search Issue Category <span className="text-rose-400">*</span>
@@ -1339,7 +1931,7 @@ Status:     VERIFIED & SECURED SESSION
                       type="file"
                       ref={fileInputRef}
                       accept="image/*"
-                      onChange={handlePhotoSelect}
+                      onChange={(e) => void handlePhotoSelect(e)}
                       className="hidden"
                     />
                     
@@ -1357,7 +1949,10 @@ Status:     VERIFIED & SECURED SESSION
                     ) : (
                       <button
                         type="button"
-                        onClick={() => fileInputRef.current?.click()}
+                        onClick={() => {
+                          isPickingFileRef.current = true;
+                          fileInputRef.current?.click();
+                        }}
                         className="w-full py-4 border-2 border-dashed border-slate-800 hover:border-cyan-500/50 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-slate-400 hover:text-white bg-slate-950/40 transition text-xs font-bold"
                       >
                         <span>Tap to upload a photo</span>
@@ -1375,7 +1970,7 @@ Status:     VERIFIED & SECURED SESSION
                     </button>
                     <button
                       type="submit"
-                      disabled={!description.trim()}
+                      disabled={!description.trim() || isSubmittingReport}
                       className="flex-1 bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-extrabold py-3 rounded-2xl text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-rose-600/30 disabled:opacity-50"
                     >
                       <Send className="w-4 h-4" />
@@ -1401,7 +1996,7 @@ Status:     VERIFIED & SECURED SESSION
                 </button>
               </div>
 
-              <div id="printable-receipt" className="bg-slate-800/50 rounded-2xl p-4 border border-slate-700/50 space-y-3 font-mono text-xs relative overflow-hidden">
+              <div id="printable-receipt" className="bg-slate-800/50 rounded-2xl p-4 border border-slate-700/50 space-y-3 font-mono text-xs">
                 <div className="text-center pb-3 border-b border-slate-700 border-dashed">
                   <h4 className="font-black text-lg text-white tracking-widest">JRMSU LABTRACK</h4>
                   <p className="text-[10px] text-slate-400">Official Lab Session Receipt</p>
@@ -1409,7 +2004,7 @@ Status:     VERIFIED & SECURED SESSION
                 
                 <div className="space-y-2 pt-1">
                   <div className="flex justify-between"><span className="text-slate-400">Station:</span> <span className="text-white font-bold">{displayStation}</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">Student:</span> <span className="text-white font-bold">Student</span></div>
+                  <div className="flex justify-between"><span className="text-slate-400">Student:</span> <span className="text-white font-bold">{studentName}</span></div>
                   <div className="flex justify-between"><span className="text-slate-400">Campus:</span> <span className="text-cyan-400 font-bold text-right truncate pl-4">{scannedLocation.campus}</span></div>
                   <div className="flex justify-between"><span className="text-slate-400">Lab:</span> <span className="text-cyan-400 font-bold text-right truncate pl-4">{scannedLocation.lab}</span></div>
                   <div className="flex justify-between"><span className="text-slate-400">Date:</span> <span className="text-white">{currentDateStr}</span></div>
@@ -1459,7 +2054,7 @@ Status:     VERIFIED & SECURED SESSION
                 <span className="text-[9px] font-mono font-bold text-slate-800 mt-1 tracking-widest">{dynamicStudentId}</span>
               </div>
               <div>
-                <h4 className="font-extrabold text-base">Student</h4>
+                <h4 className="font-extrabold text-base">{studentName}</h4>
                 <p className="text-xs text-slate-400">Student Account</p>
               </div>
               <button onClick={() => setShowDigitalIdModal(false)} className="w-full bg-cyan-600 text-white font-bold py-2.5 rounded-2xl text-xs">

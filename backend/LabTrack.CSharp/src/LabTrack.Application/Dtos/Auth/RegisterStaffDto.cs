@@ -4,8 +4,8 @@ namespace LabTrack.Application.Dtos.Auth;
 
 public class RegisterStaffDto
 {
-    [Required]
-    [EmailAddress]
+    public string? InstitutionalId { get; set; }
+    public string? SchoolId { get; set; }
     public string Email { get; set; } = string.Empty;
 
     [Required]
@@ -13,7 +13,7 @@ public class RegisterStaffDto
 
     public string FirstName { get; set; } = string.Empty;
     public string LastName { get; set; } = string.Empty;
-    public string Role { get; set; } = "STUDENT";
+    public string Role { get; set; } = "INSTRUCTOR";
     public string? Campus { get; set; }
     public string? Pin { get; set; }
 }

@@ -118,6 +118,137 @@ public sealed class AuthController : ControllerBase
     // =========================================================================
     // STEP 1: FORGOT PASSWORD - GENERATE & SEND 6-DIGIT CODE TO GMAIL
     // =========================================================================
+    [HttpGet("verify-id/{institutionalId}")]
+    [AllowAnonymous]
+    public async Task<ActionResult<ApiResponse<object>>> VerifyInstitutionalId(
+        string institutionalId,
+        [FromQuery] string? category = null,
+        CancellationToken cancellationToken = default)
+    {
+        var cleanId = (institutionalId ?? string.Empty).Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(cleanId))
+        {
+            return Ok(ApiResponse<object>.Ok(new
+            {
+                isValid = false,
+                isClaimed = false,
+                message = "Please enter a valid Institutional ID Number."
+            }));
+        }
+
+        try
+        {
+            bool found = false;
+            string dbId = cleanId, firstName = "", lastName = "", email = "", userCat = "", dept = "";
+            bool isActive = false, isClaimed = false;
+
+            var conn = _db.Database.GetDbConnection();
+            var shouldClose = conn.State != System.Data.ConnectionState.Open;
+            if (shouldClose) await conn.OpenAsync(cancellationToken);
+
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    SELECT institutional_id, first_name, last_name, email, user_category, department, is_active, is_claimed
+                    FROM security.institutional_roster
+                    WHERE UPPER(institutional_id) = @id
+                    LIMIT 1;";
+                var pId = cmd.CreateParameter();
+                pId.ParameterName = "id";
+                pId.Value = cleanId;
+                cmd.Parameters.Add(pId);
+
+                using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    found = true;
+                    dbId = reader.IsDBNull(0) ? cleanId : reader.GetString(0);
+                    firstName = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                    lastName = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                    email = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+                    userCat = reader.IsDBNull(4) ? string.Empty : reader.GetString(4).Trim().ToUpperInvariant();
+                    dept = reader.IsDBNull(5) ? string.Empty : reader.GetString(5);
+                    isActive = !reader.IsDBNull(6) && reader.GetBoolean(6);
+                    isClaimed = !reader.IsDBNull(7) && reader.GetBoolean(7);
+                }
+            }
+            finally
+            {
+                if (shouldClose && conn.State == System.Data.ConnectionState.Open)
+                {
+                    await conn.CloseAsync();
+                }
+            }
+
+            if (!found)
+            {
+                return Ok(ApiResponse<object>.Ok(new
+                {
+                    isValid = false,
+                    isClaimed = false,
+                    message = $"ID '{cleanId}' was not found in the official JRMSU roster. Please contact a System Administrator."
+                }));
+            }
+
+            if (!isActive)
+            {
+                return Ok(ApiResponse<object>.Ok(new
+                {
+                    isValid = false,
+                    isClaimed,
+                    message = $"ID '{dbId}' is currently deactivated in the university roster."
+                }));
+            }
+
+            var reqCat = (category ?? string.Empty).Trim().ToUpperInvariant();
+            if (!string.IsNullOrEmpty(reqCat))
+            {
+                var wantsAdmin = reqCat.Contains("ADMIN") || reqCat.Contains("TECH");
+                var rowIsAdmin = userCat.Contains("ADMIN") || userCat.Contains("TECH");
+                if (wantsAdmin != rowIsAdmin)
+                {
+                    return Ok(ApiResponse<object>.Ok(new
+                    {
+                        isValid = false,
+                        isClaimed,
+                        message = wantsAdmin
+                            ? $"ID '{dbId}' is not pre-authorized for the Admin portal."
+                            : $"ID '{dbId}' is not authorized for the Instructor portal."
+                    }));
+                }
+            }
+
+            if (!isClaimed)
+            {
+                var alreadyInUsers = await _db.Users.AnyAsync(
+                    u => (u.InstitutionalId != null && u.InstitutionalId.ToUpper() == cleanId) ||
+                         (!string.IsNullOrEmpty(email) && u.Email.ToLower() == email.ToLower()),
+                    cancellationToken);
+                if (alreadyInUsers) isClaimed = true;
+            }
+
+            return Ok(ApiResponse<object>.Ok(new
+            {
+                isValid = true,
+                isClaimed,
+                institutionalId = dbId,
+                firstName,
+                lastName,
+                fullName = $"{firstName} {lastName}".Trim(),
+                email,
+                department = dept,
+                userCategory = userCat,
+                message = isClaimed ? $"ID {dbId} is already activated. Please sign in instead." : "Roster identity verified."
+            }));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error verifying institutional ID {InstitutionalId}", cleanId);
+            return StatusCode(500, ApiResponse<object>.Fail("VERIFY_ID_ERROR", "Unable to verify institutional ID against database."));
+        }
+    }
+
     [HttpPost("forgot-password")]
     [AllowAnonymous]
     public async Task<ActionResult<ApiResponse<object>>> ForgotPassword(
@@ -151,7 +282,7 @@ public sealed class AuthController : ControllerBase
         var smtpPort = int.TryParse(_config["EmailSettings:SmtpPort"], out var p) ? p : 587;
         var smtpUser = _config["EmailSettings:Username"] ?? Environment.GetEnvironmentVariable("GMAIL_USER") ?? string.Empty;
         var smtpPass = _config["EmailSettings:Password"] ?? Environment.GetEnvironmentVariable("GMAIL_APP_PASSWORD") ?? string.Empty;
-        var senderEmail = !string.IsNullOrWhiteSpace(smtpUser) ? smtpUser : (_config["EmailSettings:SenderEmail"] ?? "jrmsulabtrack@gmail.com");
+        var senderEmail = !string.IsNullOrWhiteSpace(_config["EmailSettings:SenderEmail"]) ? _config["EmailSettings:SenderEmail"]! : (!string.IsNullOrWhiteSpace(smtpUser) ? smtpUser : "jrmsulabtrack@gmail.com");
         var senderName = _config["EmailSettings:SenderName"] ?? "JRMSU LabTrack Security";
 
         var smtpSent = false;
@@ -205,7 +336,6 @@ public sealed class AuthController : ControllerBase
             userName = $"{user.FirstName} {user.LastName}".Trim(),
             smtpSent,
             expiresInSeconds = 600,
-            verificationCode = code,
             message = smtpSent
                 ? $"A 6-digit verification code has been sent to {email}."
                 : $"Verification code generated for {email}."

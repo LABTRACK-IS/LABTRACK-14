@@ -8,7 +8,7 @@ Authentication: Bearer Token (Admin, Technician, or Researcher roles)
 
 Core Schemas: maintenance, inventory, audit
 
-Underlying Database Views: maintenance.v_dashboard_maintenance_metrics, inventory.v_asset_details_comprehensive
+Underlying Database Views: public.VDashboardMaintenanceMetrics, public.VAssetDetailsComprehensive
 
 2. API Endpoints
 2.1 Submit Problem Report

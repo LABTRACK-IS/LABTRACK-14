@@ -6,9 +6,9 @@ Base Endpoint: http://localhost/api/v1/scheduling/qr
 
 Authentication: Bearer Token (Admin, Technician, or Researcher roles)
 
-Token Standard: Cryptographically signed UUID tokens mapped to physical assets (scheduling.qr_tokens).
+Token Standard: Cryptographically signed UUID tokens mapped to physical assets (public.QrTokens).
 
-Active Session Lock: QR check-ins require an approved reservation or an available asset state. Successfully checking in updates the asset's operational status to In Use and logs an entry in scheduling.usage_sessions.
+Active Session Lock: QR check-ins require an approved reservation or an available asset state. Successfully checking in updates the asset's operational status to In Use and logs an entry in public.UsageSessions.
 
 2. API Endpoints
 2.1 Generate / Rotate QR Token

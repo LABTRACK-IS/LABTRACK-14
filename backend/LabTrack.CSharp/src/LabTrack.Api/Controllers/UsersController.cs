@@ -64,6 +64,7 @@ public sealed class UsersController : ControllerBase
     }
 
     [HttpGet]
+    [HttpGet("/api/v1/admin/users")]
     public async Task<ActionResult<ApiResponse<PaginationResponse<UserDto>>>> GetUsers(
         [FromQuery] int pageNumber = 1,
         [FromQuery] int pageSize = 10,
@@ -225,5 +226,15 @@ public sealed class UsersController : ControllerBase
                 "USER_DELETE_ERROR",
                 "An error occurred while deleting the user account.: " + ex.Message + (ex.InnerException != null ? " [" + ex.InnerException.Message + "]" : "")));
         }
+    }
+
+    [HttpGet("me")]
+    public ActionResult<ApiResponse<object>> GetCurrentUser()
+    {
+        var id = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? User.FindFirst("sub")?.Value ?? string.Empty;
+        var email = User.FindFirst(System.Security.Claims.ClaimTypes.Email)?.Value ?? string.Empty;
+        var name = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? string.Empty;
+        var role = User.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value ?? string.Empty;
+        return Ok(ApiResponse<object>.Ok(new { id, email, name, role }));
     }
 }

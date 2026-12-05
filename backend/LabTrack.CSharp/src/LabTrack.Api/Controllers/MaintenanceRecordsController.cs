@@ -1,4 +1,4 @@
-﻿using LabTrack.Api.Contracts;
+using LabTrack.Api.Contracts;
 using LabTrack.Infrastructure.Persistence.DbContext;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -205,7 +205,7 @@ public sealed class MaintenanceRecordsController : ControllerBase
             }
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = @"DELETE FROM labtrack_schema.""MaintenanceRecords"" WHERE ""Id"" = @id";
+                cmd.CommandText = @"UPDATE labtrack_schema.""MaintenanceRecords"" SET ""IsDeleted"" = TRUE, ""DeletedAt"" = clock_timestamp(), ""LastModifiedAtUtc"" = clock_timestamp() WHERE ""Id"" = @id AND COALESCE(""IsDeleted"", FALSE) = FALSE";
                 AddParam(cmd, "id", id);
                 await cmd.ExecuteNonQueryAsync(ct);
             }

@@ -16,7 +16,7 @@ Bash
 #!/bin/bash
 # =============================================================================
 # LabTrack Automated Database Backup Script
-# Target: PostgreSQL 16 (Multi-Schema Instance)
+# Target: PostgreSQL 16 (public schema (EF Core) Instance)
 # =============================================================================
 
 set -e
@@ -109,5 +109,5 @@ SQL
 SELECT * FROM public.fn_verify_labtrack_schema_deployment();
 
 -- 2. Validate cryptographic forensic audit chain integrity
-SELECT * FROM audit.fn_verify_forensic_ledger_integrity();
+SELECT * FROM EF Core / API service logic();
 Expected Outcome: Both verification functions must return status codes indicating VALID and zero broken hash links across the forensic ledger.

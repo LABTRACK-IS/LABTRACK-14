@@ -202,14 +202,45 @@ public class LabTrackDbContext : Microsoft.EntityFrameworkCore.DbContext
 
     public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
+        ApplySoftDeleteConversion();
         UpdateAuditTimestamps();
         return base.SaveChangesAsync(cancellationToken);
     }
 
     public override int SaveChanges()
     {
+        ApplySoftDeleteConversion();
         UpdateAuditTimestamps();
         return base.SaveChanges();
+    }
+
+    /// <summary>
+    /// Enterprise Soft-Delete Interceptor: automatically converts any EF Core EntityState.Deleted
+    /// into a non-destructive soft delete (IsDeleted = true, DeletedAt = utcNow) across all repositories.
+    /// </summary>
+    private void ApplySoftDeleteConversion()
+    {
+        var utcNow = DateTime.UtcNow;
+        var deletedEntries = ChangeTracker.Entries()
+            .Where(e => e.State == EntityState.Deleted)
+            .ToList();
+
+        foreach (var entry in deletedEntries)
+        {
+            if (entry.Metadata.FindProperty("IsDeleted") is null) continue;
+
+            entry.State = EntityState.Modified;
+            entry.Property("IsDeleted").CurrentValue = true;
+
+            if (entry.Metadata.FindProperty("DeletedAt") is not null)
+                entry.Property("DeletedAt").CurrentValue = utcNow;
+
+            if (entry.Metadata.FindProperty("IsActive") is not null)
+                entry.Property("IsActive").CurrentValue = false;
+
+            if (entry.Metadata.FindProperty("LastModifiedAtUtc") is not null)
+                entry.Property("LastModifiedAtUtc").CurrentValue = utcNow;
+        }
     }
 
     private void UpdateAuditTimestamps()

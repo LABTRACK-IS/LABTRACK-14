@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { apiClient } from '../api/apiClient';
+import { apiClient } from '@/lib/api-client';
 
 export interface PcSession {
   sessionId: string;
@@ -10,31 +10,35 @@ export interface PcSession {
   lastHeartbeatTime: string;
 }
 
+const GUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export const usePcSession = (sessionId: string | null) => {
   const [session, setSession] = useState<PcSession | null>(null);
   const [isWarningActive, setIsWarningActive] = useState<boolean>(false);
   const [graceCountdown, setGraceCountdown] = useState<number>(30);
   const [error, setError] = useState<string | null>(null);
 
-  const heartbeatTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const countdownTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const heartbeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const isValidGuid = Boolean(sessionId && GUID_REGEX.test(sessionId));
 
   const sendHeartbeat = useCallback(async () => {
-    if (!sessionId) return;
+    if (!sessionId || !GUID_REGEX.test(sessionId)) return;
     try {
-      const response = await apiClient.post<PcSession>('/api/v1/pc-usage/heartbeat', { sessionId });
-      const data = (response as any)?.data?.data || (response as any)?.data;
-      if (!data || typeof data !== 'object') {
-        setError('Unexpected heartbeat response');
-        return;
-      }
-      setSession(data);
-
-      if (data.status === 'WARNING_GRACE') {
-        setIsWarningActive(true);
-      } else {
-        setIsWarningActive(false);
-        setGraceCountdown(30);
+      const response = await apiClient.post<PcSession>('/api/v1/pc-usage/heartbeat', {
+        sessionId,
+        qrToken: 'AUTO',
+      });
+      const data = (response as any)?.data?.data ?? (response as any)?.data;
+      if (data && typeof data === 'object') {
+        setSession(data);
+        if (data.status === 'WARNING_GRACE') {
+          setIsWarningActive(true);
+        } else {
+          setIsWarningActive(false);
+          setGraceCountdown(30);
+        }
       }
       setError(null);
     } catch (err: any) {
@@ -43,12 +47,11 @@ export const usePcSession = (sessionId: string | null) => {
   }, [sessionId]);
 
   const endSession = useCallback(async () => {
-    if (!sessionId) return;
+    if (!sessionId || !GUID_REGEX.test(sessionId)) return;
     try {
-      await apiClient.post("/api/v1/pc-usage/end-session/" + sessionId, {});
+      await apiClient.post('/api/v1/pc-usage/end-session/' + sessionId, {});
       setSession(null);
       setIsWarningActive(false);
-      // Don't redirect if already on student page (student scan flow)
       if (!window.location.pathname.includes('/student')) {
         window.location.href = '/login/admin';
       }
@@ -58,21 +61,21 @@ export const usePcSession = (sessionId: string | null) => {
   }, [sessionId]);
 
   useEffect(() => {
-    if (!sessionId) return;
-    sendHeartbeat();
-    heartbeatTimerRef.current = setInterval(sendHeartbeat, 10000);
+    if (!isValidGuid) return;
+    void sendHeartbeat();
+    heartbeatTimerRef.current = setInterval(() => void sendHeartbeat(), 30000);
     return () => {
       if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
     };
-  }, [sessionId, sendHeartbeat]);
+  }, [isValidGuid, sendHeartbeat]);
 
   useEffect(() => {
     if (isWarningActive) {
       countdownTimerRef.current = setInterval(() => {
         setGraceCountdown((prev) => {
           if (prev <= 1) {
-            clearInterval(countdownTimerRef.current!);
-            endSession();
+            if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+            void endSession();
             return 0;
           }
           return prev - 1;
@@ -89,4 +92,5 @@ export const usePcSession = (sessionId: string | null) => {
 
   return { session, isWarningActive, graceCountdown, error, sendHeartbeat, endSession };
 };
+
 export default usePcSession;

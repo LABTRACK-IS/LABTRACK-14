@@ -12,7 +12,7 @@ public sealed class PythonAiHealthCheck : IHealthCheck
         _httpClient = httpClient;
         _fastApiBaseUrl = configuration["Services:FastApiUrl"] 
             ?? configuration["FastApi:BaseUrl"] 
-            ?? "http://localhost:8000";
+            ?? "http://127.0.0.1:8000";
     }
 
     public async Task<HealthCheckResult> CheckHealthAsync(

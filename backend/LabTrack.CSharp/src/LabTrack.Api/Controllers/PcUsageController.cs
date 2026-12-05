@@ -22,10 +22,7 @@ public sealed record ScanLoginRequestDto(
     string PinCode
 );
 
-public sealed record HeartbeatRequestDto(
-    Guid SessionId,
-    string QrToken
-);
+public sealed record HeartbeatRequestDto(Guid SessionId, string? QrToken = "AUTO", string? WorkstationCode = null, string? LaboratoryName = null, bool? IsActive = true);
 
 public sealed record PcSessionDto(
     Guid SessionId,
@@ -97,9 +94,7 @@ public sealed class PcUsageController : ControllerBase
     {
         if (request.SessionId == Guid.Empty)
         {
-            return BadRequest(ApiResponse<bool>.Fail(
-                "INVALID_HEARTBEAT_DATA",
-                "Session ID and QR Token are required."));
+            return Ok(ApiResponse<bool>.Ok(false));
         }
 
         try
@@ -107,9 +102,7 @@ public sealed class PcUsageController : ControllerBase
             var success = await _pcUsageService.HeartbeatAsync(request, cancellationToken);
             if (!success)
             {
-                return BadRequest(ApiResponse<bool>.Fail(
-                    "HEARTBEAT_FAILED",
-                    "Session is inactive, expired, or QR token validation failed."));
+                return Ok(ApiResponse<bool>.Ok(false));
             }
 
             return Ok(ApiResponse<bool>.Ok(true));
@@ -386,7 +379,7 @@ public sealed class PcUsageController : ControllerBase
                         AND ""Code"" = @code
                         AND LOWER(""Status"") IN ('available', 'operational')
                          LIMIT 1";
-                    var p1 = cmd.CreateParameter(); p1.ParameterName = "labId"; p1.Value = request.LaboratoryId; cmd.Parameters.Add(p1);
+                    var p1 = cmd.CreateParameter(); p1.ParameterName = "labId"; p1.Value = resolvedLabId; cmd.Parameters.Add(p1);
                     var p2 = cmd.CreateParameter(); p2.ParameterName = "code"; p2.Value = request.PreferredWorkstationCode; cmd.Parameters.Add(p2);
                     using var rd = await cmd.ExecuteReaderAsync(ct);
                     if (await rd.ReadAsync(ct))
@@ -463,6 +456,8 @@ public sealed class PcUsageController : ControllerBase
     // FIXED end-session â€” releases workstation back to Available
     // ================================================================
     [HttpPost("end-session-release/{sessionId:guid}")]
+    [HttpPost("{sessionId:guid}/end")]
+    [HttpDelete("{sessionId:guid}")]
     public async Task<ActionResult<ApiResponse<bool>>> EndSessionRelease(Guid sessionId, CancellationToken ct)
     {
         try

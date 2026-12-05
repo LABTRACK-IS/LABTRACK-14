@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import * as signalR from '@microsoft/signalr';
-import { resolveSignalRHubUrl, SIGNALR_ENDPOINTS } from '../lib/signalr';
+import { resolveSignalRHubUrl, SIGNALR_ENDPOINTS } from '@/lib/signalr';
 
 export const useRealtime = (onDataUpdate?: () => void, onNotificationUpdate?: () => void) => {
   const callbackRef = useRef({ onDataUpdate, onNotificationUpdate });
@@ -8,8 +8,7 @@ export const useRealtime = (onDataUpdate?: () => void, onNotificationUpdate?: ()
 
   useEffect(() => {
     const getToken = () =>
-      sessionStorage.getItem('labtrack_token') ||
-      localStorage.getItem('labtrack_token') ||
+      sessionStorage.getItem("labtrack_token") ||
       '';
 
     const primaryUrl = resolveSignalRHubUrl(SIGNALR_ENDPOINTS.LABTRACK_HUB);

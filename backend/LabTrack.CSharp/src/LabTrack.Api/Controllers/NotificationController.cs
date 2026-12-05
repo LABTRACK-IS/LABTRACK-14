@@ -47,6 +47,7 @@ public sealed class NotificationController : ControllerBase
     }
 
     [HttpGet]
+    [HttpGet("/api/v1/admin/notifications")]
     public async Task<ActionResult<ApiResponse<PaginationResponse<NotificationDto>>>> GetMyNotifications(
         [FromQuery] int pageNumber = 1,
         [FromQuery] int pageSize = 10,
@@ -117,6 +118,7 @@ public sealed class NotificationController : ControllerBase
     }
 
     [HttpPost("read-all")]
+    [HttpPost("mark-all-read")]
     public async Task<ActionResult<ApiResponse<bool>>> MarkAllAsRead(
         CancellationToken cancellationToken)
     {
@@ -143,6 +145,7 @@ public sealed class NotificationController : ControllerBase
     }
 
     [HttpPost]
+    [HttpPost("broadcast")]
     [Authorize(Roles = "TECHNICIAN,ADMIN,ADMIN_TECHNICIAN")]
     public async Task<ActionResult<ApiResponse<NotificationDto>>> CreateNotification(
         [FromBody] CreateNotificationDto request,

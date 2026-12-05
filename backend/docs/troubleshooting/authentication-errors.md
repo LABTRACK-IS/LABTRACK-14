@@ -33,7 +33,7 @@ Resolution:
 
 Check that the refresh token endpoint (/api/v1/auth/refresh) is reachable.
 
-Verify that auth.user_sessions records show is_active = TRUE for the active session UUID.
+Verify that public.UserSessions records show is_active = TRUE for the active session UUID.
 
 3.2 Scenario B: Row-Level Security (RLS) Context Errors (RLS_CONTEXT_MISSING)
 Symptom: Database queries return empty data sets or throw policy violation exceptions despite valid user credentials.
@@ -47,17 +47,17 @@ SET LOCAL app.current_user_id = '<user_uuid>';
 3.3 Scenario C: Brute-Force Defense & Account Lockout
 Symptom: Valid login credentials result in 423 Locked responses.
 
-Diagnosis: Query auth.security_incidents to review recent failed authentication attempts and IP throttling triggers.
+Diagnosis: Query public.SecurityIncidents to review recent failed authentication attempts and IP throttling triggers.
 
 Resolution:
 
 SQL
 SELECT incident_id, user_id, ip_address, incident_type, created_at
-FROM auth.security_incidents
+FROM public.SecurityIncidents
 WHERE incident_type = 'BRUTE_FORCE_LOCKOUT'
 ORDER BY created_at DESC
 LIMIT 10;
-If verified as legitimate, administrators can manually clear the lockout timestamp in auth.users.
+If verified as legitimate, administrators can manually clear the lockout timestamp in public.Users.
 
 4. Diagnostic SQL Toolkit for Administrators
 Run the following administrative queries directly against the PostgreSQL 16 database to troubleshoot session and security state:
@@ -72,9 +72,9 @@ SELECT
     us.created_at,
     us.expires_at,
     us.is_active
-FROM auth.user_sessions us
-JOIN auth.users u ON us.user_id = u.id
-JOIN auth.roles r ON u.role_id = r.id
+FROM public.UserSessions us
+JOIN public.Users u ON us.user_id = u.id
+JOIN public.Roles r ON u.role_id = r.id
 WHERE us.is_active = TRUE
 ORDER BY us.created_at DESC;
 4.2 Verify Revoked Token Blacklist
@@ -84,6 +84,6 @@ SELECT
     user_id,
     revocation_reason,
     revoked_at
-FROM auth.revoked_tokens
+FROM public.RevokedTokens
 ORDER BY revoked_at DESC
 LIMIT 50;

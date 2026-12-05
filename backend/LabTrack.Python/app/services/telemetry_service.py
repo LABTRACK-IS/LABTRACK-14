@@ -1,4 +1,4 @@
-﻿import json
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -7,7 +7,7 @@ from app.db.postgres import fetch_query, execute_query, resolve_table_fqn
 logger = logging.getLogger("labtrack.telemetry")
 
 class TelemetryService:
-    """Persistent & real-time PC telemetry service backed by PostgreSQL labtrack_schema.telemetry_logs."""
+    """Persistent & real-time PC telemetry service backed by PostgreSQL ai.telemetry_logs."""
 
     def __init__(self) -> None:
         self._store: dict[str, list[dict[str, Any]]] = {}
@@ -26,7 +26,7 @@ class TelemetryService:
         }
         self._store.setdefault(workstation_id, []).append(entry)
         await execute_query(
-            "INSERT INTO labtrack_schema.telemetry_logs (workstation_id, cpu_pct, memory_pct, temperature_celsius, status, payload_json) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO ai.telemetry_logs (workstation_id, cpu_pct, memory_pct, temperature_celsius, status, payload_json) VALUES ($1, $2, $3, $4, $5, $6)",
             (workstation_id, cpu, mem, temp, status, json.dumps(entry))
         )
         ws_fqn = await resolve_table_fqn("Workstations")
@@ -43,7 +43,7 @@ class TelemetryService:
         if entries:
             return entries[-1]
         db_rows = await fetch_query(
-            "SELECT workstation_id, cpu_pct, memory_pct, temperature_celsius, status, received_at FROM labtrack_schema.telemetry_logs WHERE workstation_id = $1 ORDER BY id DESC LIMIT 1",
+            "SELECT workstation_id, cpu_pct, memory_pct, temperature_celsius, status, received_at FROM ai.telemetry_logs WHERE workstation_id = $1 ORDER BY id DESC LIMIT 1",
             (workstation_id,)
         )
         if db_rows:
@@ -73,7 +73,7 @@ class TelemetryService:
 
     async def get_history(self, workstation_id: str, limit: int = 100) -> list[dict[str, Any]]:
         db_rows = await fetch_query(
-            "SELECT workstation_id, cpu_pct, memory_pct, temperature_celsius, status, received_at FROM labtrack_schema.telemetry_logs WHERE workstation_id = $1 ORDER BY id DESC LIMIT $2",
+            "SELECT workstation_id, cpu_pct, memory_pct, temperature_celsius, status, received_at FROM ai.telemetry_logs WHERE workstation_id = $1 ORDER BY id DESC LIMIT $2",
             (workstation_id, limit)
         )
         if db_rows:

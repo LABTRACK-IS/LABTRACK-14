@@ -8,7 +8,7 @@ Base Endpoint: http://localhost/api/v1/financial
 
 Authentication: Bearer Token (Admin, Auditor, or Technician roles)
 
-Underlying Database Views: financial.v_financial_summary_executive, financial.v_cost_center_budget_breakdown, financial.v_asset_depreciation_schedule_projection
+Underlying Database Views: public.VFinancialSummaryExecutive, public.VCostCenterBudgetBreakdown, public.VAssetDepreciationScheduleProjection
 
 2. API Endpoints
 2.1 Executive Financial Summary

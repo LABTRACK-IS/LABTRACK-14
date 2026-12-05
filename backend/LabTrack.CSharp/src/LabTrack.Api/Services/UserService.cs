@@ -1,3 +1,4 @@
+using Npgsql;
 using LabTrack.Api.Contracts;
 using LabTrack.Application.Interfaces;
 using LabTrack.Domain.Entities;
@@ -100,11 +101,25 @@ public class UserService : LabTrack.Api.Controllers.IUserService
 
     public async Task<bool> DeleteUserAsync(Guid id, CancellationToken ct = default)
     {
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.Id == id, ct);
-        if (user is null) return false;
-        user.IsDeleted = true; user.DeletedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync(ct);
-        return true;
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"CALL labtrack_schema.sp_soft_delete_user({id}, {"admin-portal"}, {"Soft deleted via Admin User Access Management"})",
+                ct);
+            await tx.CommitAsync(ct);
+            return true;
+        }
+        catch (PostgresException pg) when (pg.SqlState == "P0002")
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
     }
 
     public async Task<bool> ToggleUserStatusAsync(Guid id, bool isActive, CancellationToken ct = default)

@@ -1,9 +1,9 @@
-﻿import os
+import os
 import time
 import logging
 from typing import Any, Dict, List, Optional
 from datetime import datetime
-from app.config import settings
+from app.core.config import settings
 
 logger = logging.getLogger("labtrack.postgres")
 
@@ -53,7 +53,7 @@ async def execute_query(sql: str, params: tuple = ()) -> bool:
 async def resolve_table_fqn(table_name: str) -> Optional[str]:
     rows = await fetch_query(
         "SELECT table_schema, table_name FROM information_schema.tables "
-        "WHERE table_schema IN ('labtrack_schema', 'public') AND LOWER(table_name) = LOWER($1) LIMIT 1",
+        "WHERE table_schema IN ('labtrack_schema', 'ai', 'audit', 'reporting', 'public') AND LOWER(table_name) = LOWER($1) LIMIT 1",
         (table_name,)
     )
     if rows:
@@ -93,7 +93,7 @@ async def introspect_full_database(force_refresh: bool = False) -> Dict[str, Any
         try:
             tables = await conn.fetch(
                 "SELECT table_schema, table_name FROM information_schema.tables "
-                "WHERE table_schema IN ('labtrack_schema', 'public') AND table_type = 'BASE TABLE' ORDER BY table_name"
+                "WHERE table_schema IN ('labtrack_schema', 'ai', 'audit', 'reporting', 'public') AND table_type = 'BASE TABLE' ORDER BY table_name"
             )
             for tbl in tables:
                 s_name = tbl["table_schema"]

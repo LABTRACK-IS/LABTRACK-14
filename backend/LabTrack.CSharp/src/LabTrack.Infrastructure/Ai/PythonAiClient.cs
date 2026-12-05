@@ -10,7 +10,7 @@ public class PythonAiClientOptions
 {
     public const string SectionName = "PythonAiClient";
 
-    public string BaseUrl { get; set; } = "http://localhost:8000";
+    public string BaseUrl { get; set; } = "http://127.0.0.1:8000";
     public string ApiKey { get; set; } = string.Empty;
     public int TimeoutSeconds { get; set; } = 30;
 }
@@ -70,7 +70,7 @@ public class PythonAiClient : IPythonAiClient
     {
         try
         {
-            var response = await _httpClient.PostAsJsonAsync("api/v1/generate", request, cancellationToken);
+            var response = await _httpClient.PostAsJsonAsync("api/v1/ai/chat", new { prompt = request.Prompt, system_context = request.SystemContext }, cancellationToken);
 
             if (response.IsSuccessStatusCode)
             {
